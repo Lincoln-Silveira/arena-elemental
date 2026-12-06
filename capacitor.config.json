@@ -1,0 +1,11 @@
+{
+  "appId": "com.arenaelemental.jogo",
+  "appName": "Arena Elemental",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}

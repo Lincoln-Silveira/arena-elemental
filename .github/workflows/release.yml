@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Nome do release. Use v0.2.0 só na main, depois do merge."
+        required: false
+        default: "v0.2.0-rc.1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - run: npm run build
+      - run: npx cap sync android
+      - name: Keystore de teste
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/arena-teste.keystore" \
+            -alias arena \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass arenaelemental -keypass arenaelemental \
+            -dname "CN=Arena Elemental, OU=Teste, O=Arena Elemental, L=Sao Paulo, ST=SP, C=BR"
+      - name: APK e AAB
+        env:
+          ARENA_KEYSTORE: ${{ runner.temp }}/arena-teste.keystore
+          ARENA_KEYSTORE_PASS: arenaelemental
+          ARENA_KEY_ALIAS: arena
+          ARENA_KEY_PASS: arenaelemental
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleDebug assembleRelease bundleRelease --no-daemon
+          mkdir -p ../release-files
+          cp app/build/outputs/apk/debug/app-debug.apk ../release-files/ArenaElemental-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk ../release-files/ArenaElemental-release.apk
+          cp app/build/outputs/bundle/release/app-release.aab ../release-files/ArenaElemental-release.aab
+          ls -lh ../release-files
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: release-files/*
+          if-no-files-found: error
+
+  desktop:
+    name: ${{ matrix.nome }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            nome: Linux
+            bundles: deb,appimage
+          - os: windows-latest
+            nome: Windows
+            bundles: nsis,msi
+          - os: macos-latest
+            nome: macOS
+            bundles: dmg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Dependências do Linux
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - name: Instalador
+        shell: bash
+        run: npx tauri build --bundles "${{ matrix.bundles }}"
+      - name: Reunir instaladores
+        shell: bash
+        run: |
+          mkdir -p release-files
+          find src-tauri/target/release/bundle -type f \
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.msi' -o -name '*.exe' -o -name '*.dmg' \) \
+            -exec cp {} release-files/ \;
+          ls -lh release-files
+          test -n "$(ls -A release-files)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.nome }}
+          path: release-files/*
+          if-no-files-found: error
+
+  publicar:
+    name: GitHub Release
+    needs: [android, desktop]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then TAG="v0.2.0-rc.1"; fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artefatos
+          merge-multiple: false
+      - name: Listar
+        shell: bash
+        run: find artefatos -type f -print
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Arena Elemental ${{ steps.tag.outputs.tag }}
+          draft: false
+          prerelease: ${{ github.event_name != 'push' }}
+          generate_release_notes: true
+          files: artefatos/**/*
+          body: |
+            Instaladores de teste do Arena Elemental.
+
+            - Android: `ArenaElemental-debug.apk` instala direto. O APK e o AAB `release` usam uma keystore de teste criada neste workflow (alias `arena`, senha `arenaelemental`). Não use essa chave na Google Play.
+            - Windows: instalador NSIS (`.exe`) e MSI.
+            - Linux: `.deb` e `.AppImage`.
+            - macOS: `.dmg` sem assinatura da Apple.
+
+            O site continua sendo o build web. Nada foi enviado à Microsoft Store nem à Google Play.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
